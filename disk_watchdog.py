@@ -47,6 +47,7 @@ DEFAULT_CONSUMERS = (
     "~/.Trash",
 )
 DU_BUDGET_S = 60.0          # total time for all du calls in one alert
+MIN_PARTIAL_GB = 0.1        # a partial read below this is reported unreadable
 
 
 def df_boot_gb(mount="/"):
@@ -144,8 +145,9 @@ def du_gb(path, timeout, runner=subprocess.run):
     """Return (size_gb, note) for path via `du -skx`.
 
     note is "" for a clean read, "partial" when du could not read part of
-    the tree (the size is then a lower bound), or a reason ("unreadable",
-    "timed out") with size_gb None. Never raises.
+    the tree (the size is then a lower bound; "partial: permission denied"
+    when that is why), or a reason ("unreadable", "timed out") with size_gb
+    None. Never raises.
     """
     try:
         r = runner(["du", "-skx", path], capture_output=True, text=True,
@@ -158,15 +160,21 @@ def du_gb(path, timeout, runner=subprocess.run):
         kb = int(r.stdout.strip().splitlines()[-1].split()[0])
     except (IndexError, ValueError, AttributeError):
         return None, "unreadable"
-    return round(kb / (1024 ** 2), 1), ("" if r.returncode == 0 else "partial")
+    if r.returncode == 0:
+        return round(kb / (1024 ** 2), 1), ""
+    denied = "permission denied" in (getattr(r, "stderr", "") or "").lower()
+    return (round(kb / (1024 ** 2), 1),
+            "partial: permission denied" if denied else "partial")
 
 
 def top_consumers(paths, top=5, budget_s=DU_BUDGET_S, runner=subprocess.run,
                   clock=time.monotonic):
     """Alert lines for the largest of paths, biggest first. Never raises.
 
-    Missing paths are skipped. Paths du could not size are listed after the
-    top entries, so an unreadable cache is still visible in the alert.
+    Missing paths are skipped. Every path du could not fully read is listed
+    whatever its size: a partial read in the top entries keeps its rank, the
+    rest follow them, and a partial read of almost nothing is reported as
+    unreadable. So a cache cron cannot see is never silently left out.
     """
     deadline = clock() + budget_s
     sized, failed, seen = [], [], set()
@@ -182,11 +190,15 @@ def top_consumers(paths, top=5, budget_s=DU_BUDGET_S, runner=subprocess.run,
         gb, note = du_gb(path, left, runner)
         if gb is None:
             failed.append((label, note))
+        elif note and gb < MIN_PARTIAL_GB:
+            failed.append((label, note.replace("partial", "unreadable", 1)))
         else:
             sized.append((gb, label, note))
     sized.sort(key=lambda x: -x[0])
-    lines = ["%7.1f GB  %s%s" % (gb, label, " (partial)" if note else "")
-             for gb, label, note in sized[:max(top, 0)]]
+    n = max(top, 0)
+    shown = sized[:n] + [e for e in sized[n:] if e[2]]
+    lines = ["%7.1f GB  %s%s" % (gb, label, " (%s)" % note if note else "")
+             for gb, label, note in shown]
     lines += ["      ?     %s (%s)" % (label, why) for label, why in failed]
     return lines
 
