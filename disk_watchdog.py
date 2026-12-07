@@ -32,6 +32,22 @@ CONDUIT_SEND = os.path.expanduser(
 DEFAULT_STATE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "disk-state.json")
 
+# Where space usually goes on the mini. Measured with du only when an alarm
+# fires. Content Caching's own CacheUsed figure is not used: APFS clones make
+# it overcount, while du agrees with the df numbers the alarms are based on.
+DEFAULT_CONSUMERS = (
+    "/Library/Application Support/Apple/AssetCache",
+    "/Library/Developer",
+    "/private/var/folders",
+    "~/Library/Caches",
+    "~/Library/Developer",
+    "~/Library/Containers",
+    "~/Library/Application Support",
+    "~/Downloads",
+    "~/.Trash",
+)
+DU_BUDGET_S = 60.0          # total time for all du calls in one alert
+
 
 def df_boot_gb(mount="/"):
     """Return (used_gb, free_gb) for the mount from `df -k`."""
@@ -124,6 +140,57 @@ def check(samples, free_gb, used_gb, now,
     return alarms
 
 
+def du_gb(path, timeout, runner=subprocess.run):
+    """Return (size_gb, note) for path via `du -skx`.
+
+    note is "" for a clean read, "partial" when du could not read part of
+    the tree (the size is then a lower bound), or a reason ("unreadable",
+    "timed out") with size_gb None. Never raises.
+    """
+    try:
+        r = runner(["du", "-skx", path], capture_output=True, text=True,
+                   timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timed out"
+    except (OSError, ValueError):
+        return None, "unreadable"
+    try:
+        kb = int(r.stdout.strip().splitlines()[-1].split()[0])
+    except (IndexError, ValueError, AttributeError):
+        return None, "unreadable"
+    return round(kb / (1024 ** 2), 1), ("" if r.returncode == 0 else "partial")
+
+
+def top_consumers(paths, top=5, budget_s=DU_BUDGET_S, runner=subprocess.run,
+                  clock=time.monotonic):
+    """Alert lines for the largest of paths, biggest first. Never raises.
+
+    Missing paths are skipped. Paths du could not size are listed after the
+    top entries, so an unreadable cache is still visible in the alert.
+    """
+    deadline = clock() + budget_s
+    sized, failed, seen = [], [], set()
+    for label in paths:
+        path = os.path.realpath(os.path.expanduser(label))
+        if path in seen or not os.path.exists(path):
+            continue
+        seen.add(path)
+        left = deadline - clock()
+        if left <= 0:
+            failed.append((label, "skipped, time budget used"))
+            continue
+        gb, note = du_gb(path, left, runner)
+        if gb is None:
+            failed.append((label, note))
+        else:
+            sized.append((gb, label, note))
+    sized.sort(key=lambda x: -x[0])
+    lines = ["%7.1f GB  %s%s" % (gb, label, " (partial)" if note else "")
+             for gb, label, note in sized[:max(top, 0)]]
+    lines += ["      ?     %s (%s)" % (label, why) for label, why in failed]
+    return lines
+
+
 def notify(subject, text):
     """Send via the fleet's conduit-send shim (Telegram delivery)."""
     return subprocess.run([CONDUIT_SEND, "--subject", subject, text],
@@ -141,6 +208,11 @@ def main(argv=None):
     p.add_argument("--mount", default="/System/Volumes/Data")
     p.add_argument("--test-alert", action="store_true",
                    help="send a canary alert to Telegram and exit")
+    p.add_argument("--consumer", action="append", default=[],
+                   metavar="PATH",
+                   help="extra directory to size in alerts (repeatable)")
+    p.add_argument("--top", type=int, default=5,
+                   help="largest consumers to list in an alert (0 = off)")
     args = p.parse_args(argv)
     need = max(args.window_days, args.min_span_days)
     if args.keep_days < need:
@@ -176,6 +248,14 @@ def main(argv=None):
         text = ("disk-watchdog on the mini:\n" +
                 "\n".join("- " + a for a in alarms) +
                 "\nCurrent: %.1f GB free / %.1f GB used." % (free, used))
+        if args.top > 0:
+            try:
+                lines = top_consumers(
+                    list(DEFAULT_CONSUMERS) + args.consumer, top=args.top)
+            except Exception as e:  # the alert must go out regardless
+                lines = ["unavailable (%s)" % type(e).__name__]
+            if lines:
+                text += "\nTop consumers (du):\n" + "\n".join(lines)
         r = notify("disk-watchdog", text)
         if r.returncode != 0:
             sys.stderr.write(r.stderr or "conduit-send failed\n")

@@ -68,9 +68,10 @@ class Sent(list):
 class FakeRun:
     """Stand-in for subprocess.run's result."""
 
-    def __init__(self, returncode=0, stderr=""):
+    def __init__(self, returncode=0, stderr="", stdout=""):
         self.returncode = returncode
         self.stderr = stderr
+        self.stdout = stdout
 
 
 @pytest.fixture
@@ -84,6 +85,8 @@ def sent(monkeypatch):
         return FakeRun(result["rc"], "shim failed\n" if result["rc"] else "")
 
     monkeypatch.setattr(dw, "notify", fake_notify)
+    # no real du in tests: the default candidate list is emptied
+    monkeypatch.setattr(dw, "DEFAULT_CONSUMERS", ())
     calls.result = result
     return calls
 
@@ -224,3 +227,125 @@ def test_main_recovers_from_corrupt_sample(monkeypatch, tmp_path, sent):
     assert dw.main(["--state", path]) == 0
     assert sent == []
     assert len(json.loads(open(path).read())) == 1
+
+
+# --- top consumers in alerts (#5) ----------------------------------------
+
+def _du_runner(sizes_kb, rc=None, raise_for=None):
+    """Fake subprocess.run for `du -skx PATH`."""
+    calls = []
+
+    def run(cmd, **kw):
+        path = cmd[-1]
+        calls.append((path, kw.get("timeout")))
+        if raise_for and path in raise_for:
+            raise raise_for[path]
+        if path not in sizes_kb:
+            return FakeRun(1, "du: %s: Permission denied\n" % path)
+        r = FakeRun((rc or {}).get(path, 0))
+        r.stdout = "%d\t%s\n" % (sizes_kb[path], path)
+        return r
+
+    run.calls = calls
+    return run
+
+
+def _dirs(tmp_path, *names):
+    out = []
+    for n in names:
+        d = tmp_path / n
+        d.mkdir()
+        out.append(str(d))
+    return out
+
+
+GB_KB = 1024 ** 2
+
+
+def test_du_gb_parses_and_flags_partial():
+    a = _du_runner({"/x": 3 * GB_KB}, rc={"/x": 1})
+    assert dw.du_gb("/x", 5, a) == (3.0, "partial")
+    b = _du_runner({"/x": GB_KB // 2})
+    assert dw.du_gb("/x", 5, b) == (0.5, "")
+
+
+def test_du_gb_never_raises():
+    t = _du_runner({}, raise_for={"/x": dw.subprocess.TimeoutExpired("du", 1)})
+    assert dw.du_gb("/x", 1, t) == (None, "timed out")
+    o = _du_runner({}, raise_for={"/x": OSError("no du")})
+    assert dw.du_gb("/x", 1, o) == (None, "unreadable")
+    denied = _du_runner({})  # no stdout at all
+    assert dw.du_gb("/x", 1, denied) == (None, "unreadable")
+
+
+def test_top_consumers_orders_and_limits(tmp_path):
+    a, b, c = _dirs(tmp_path, "a", "b", "c")
+    run = _du_runner({a: 1 * GB_KB, b: 30 * GB_KB, c: 7 * GB_KB})
+    lines = dw.top_consumers([a, b, c, str(tmp_path / "missing")], top=2,
+                             runner=run)
+    assert len(lines) == 2
+    assert lines[0].endswith(b) and "30.0 GB" in lines[0]
+    assert lines[1].endswith(c)
+    assert [p for p, _ in run.calls] == [a, b, c]  # missing path skipped
+
+
+def test_top_consumers_lists_unreadable_after_top(tmp_path):
+    a, b = _dirs(tmp_path, "a", "b")
+    run = _du_runner({a: 2 * GB_KB})  # b: permission denied, no output
+    lines = dw.top_consumers([a, b], top=5, runner=run)
+    assert lines[0].endswith(a)
+    assert lines[1].endswith("%s (unreadable)" % b)
+
+
+def test_top_consumers_dedupes_paths(tmp_path):
+    (a,) = _dirs(tmp_path, "a")
+    run = _du_runner({a: GB_KB})
+    assert len(dw.top_consumers([a, a + "/"], runner=run)) == 1
+    assert len(run.calls) == 1
+
+
+def test_top_consumers_shares_one_time_budget(tmp_path):
+    a, b, c = _dirs(tmp_path, "a", "b", "c")
+    ticks = iter([0.0, 0.0, 50.0, 70.0])  # start, a, b, c
+    run = _du_runner({a: GB_KB, b: GB_KB, c: GB_KB})
+    lines = dw.top_consumers([a, b, c], budget_s=60, runner=run,
+                             clock=lambda: next(ticks))
+    assert [t for _, t in run.calls] == [60.0, 10.0]
+    assert lines[-1].endswith("%s (skipped, time budget used)" % c)
+
+
+def test_main_alert_includes_top_consumers(monkeypatch, tmp_path, sent):
+    a, b = _dirs(tmp_path, "cache", "dev")
+    monkeypatch.setattr(dw, "DEFAULT_CONSUMERS", (a,))
+    monkeypatch.setattr(dw.subprocess, "run",
+                        _du_runner({a: 76 * GB_KB, b: 5 * GB_KB}))
+    monkeypatch.setattr(dw, "df_boot_gb", lambda mount="/": (100.0, 20.0))
+    assert dw.main(["--state", str(tmp_path / "s.json"),
+                    "--consumer", b]) == 0
+    text = sent[0][1]
+    assert "Top consumers (du):" in text
+    assert text.index(a) < text.index(b)
+
+
+def test_main_alert_still_sends_when_du_breaks(monkeypatch, tmp_path, sent):
+    def boom(*a, **kw):
+        raise RuntimeError("anything at all")
+
+    monkeypatch.setattr(dw, "top_consumers", boom)
+    monkeypatch.setattr(dw, "df_boot_gb", lambda mount="/": (100.0, 20.0))
+    assert dw.main(["--state", str(tmp_path / "s.json")]) == 0
+    assert len(sent) == 1
+    assert "free space" in sent[0][1]
+    assert "unavailable (RuntimeError)" in sent[0][1]
+
+
+def test_main_healthy_and_top_zero_run_no_du(monkeypatch, tmp_path, sent):
+    def no_du(*a, **kw):
+        raise AssertionError("du must not run")
+
+    monkeypatch.setattr(dw, "top_consumers", no_du)
+    monkeypatch.setattr(dw, "df_boot_gb", lambda mount="/": (100.0, 200.0))
+    assert dw.main(["--state", str(tmp_path / "h.json")]) == 0  # healthy
+    monkeypatch.setattr(dw, "df_boot_gb", lambda mount="/": (100.0, 20.0))
+    assert dw.main(["--state", str(tmp_path / "a.json"), "--top", "0"]) == 0
+    assert len(sent) == 1 and "Top consumers" not in sent[0][1]
