@@ -32,6 +32,7 @@ python3 disk_watchdog.py --test-alert     # canary message through Telegram
 python3 disk_watchdog.py --min-free-gb 10000   # impossible threshold: force alarm
 python3 disk_watchdog.py --demo           # assert-based self-check
 python3 -m pytest -q                      # tests
+ruff check .                              # lint (rules pinned in ruff.toml)
 ```
 
 Options: `--min-free-gb --max-growth-gb --window-days --min-span-days
