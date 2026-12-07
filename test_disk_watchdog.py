@@ -149,3 +149,78 @@ def test_main_test_alert(monkeypatch, tmp_path, capsys, sent):
     assert not state.exists()  # canary does not record a sample
     sent.result["rc"] = 1
     assert dw.main(["--test-alert", "--state", str(state)]) == 1
+
+
+# --- state-file hardening (#6) -------------------------------------------
+
+def _write(tmp_path, obj):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(obj))
+    return str(path)
+
+
+def test_load_state_drops_sample_missing_used_gb(tmp_path):
+    now = 1_000_000_000.0
+    good = {"ts": now - 6 * 86400, "used_gb": 100.0, "free_gb": 80.0}
+    path = _write(tmp_path, [{"ts": now - 6 * 86400}, good])
+    kept = dw.load_state(path, keep_days=14, now=now)
+    assert kept == [good]
+    # and check() no longer raises on what load_state returns
+    assert any("grew" in a for a in dw.check(kept, 80.0, 112.0, now))
+
+
+@pytest.mark.parametrize("bad", [
+    {"ts": "yesterday", "used_gb": 1.0, "free_gb": 1.0},
+    {"ts": None, "used_gb": 1.0, "free_gb": 1.0},
+    {"ts": True, "used_gb": 1.0, "free_gb": 1.0},
+    {"ts": 1.0, "used_gb": "1", "free_gb": 1.0},
+    {"ts": 1.0, "used_gb": float("nan"), "free_gb": 1.0},
+    ["not", "a", "dict"],
+    42,
+])
+def test_load_state_drops_malformed_samples(tmp_path, bad):
+    now = 1_000_000_000.0
+    if isinstance(bad, dict) and isinstance(bad.get("ts"), float):
+        bad = dict(bad, ts=now - 86400)
+    path = _write(tmp_path, [bad])
+    assert dw.load_state(path, keep_days=14, now=now) == []
+
+
+def test_load_state_non_list_file_is_empty(tmp_path):
+    path = _write(tmp_path, {"ts": 1.0})
+    assert dw.load_state(path, keep_days=14) == []
+
+
+def test_load_state_drops_future_samples_and_sorts(tmp_path):
+    now = 1_000_000_000.0
+    a = {"ts": now - 2 * 86400, "used_gb": 2.0, "free_gb": 1.0}
+    b = {"ts": now - 5 * 86400, "used_gb": 1.0, "free_gb": 1.0}
+    future = {"ts": now + 2 * 86400, "used_gb": 9.0, "free_gb": 1.0}
+    path = _write(tmp_path, [a, future, b])
+    assert dw.load_state(path, keep_days=14, now=now) == [b, a]
+
+
+def test_load_state_caps_sample_count(tmp_path):
+    now = 1_000_000_000.0
+    samples = [{"ts": now - i, "used_gb": 1.0, "free_gb": 1.0}
+               for i in range(50, 0, -1)]
+    path = _write(tmp_path, samples)
+    kept = dw.load_state(path, keep_days=14, now=now, max_samples=10)
+    assert kept == samples[-10:]
+
+
+def test_main_rejects_keep_days_shorter_than_growth_window(tmp_path, sent):
+    with pytest.raises(SystemExit) as exc:
+        dw.main(["--keep-days", "3", "--state", str(tmp_path / "s.json")])
+    assert exc.value.code == 2
+    assert sent == []
+
+
+def test_main_recovers_from_corrupt_sample(monkeypatch, tmp_path, sent):
+    now = time.time()
+    path = _write(tmp_path, [{"ts": now - 6 * 86400},
+                             {"ts": "bad", "used_gb": 1.0, "free_gb": 1.0}])
+    monkeypatch.setattr(dw, "df_boot_gb", lambda mount="/": (100.0, 200.0))
+    assert dw.main(["--state", path]) == 0
+    assert sent == []
+    assert len(json.loads(open(path).read())) == 1

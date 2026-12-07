@@ -9,7 +9,8 @@ Two alarms (defaults):
      regression in its first week).
 
 State: a tiny local JSON file of {timestamp, used_gb, free_gb} samples,
-pruned to --keep-days (default 14). No hostnames, no paths.
+pruned to --keep-days (default 14) and capped at MAX_SAMPLES. Malformed
+samples are dropped on load. No hostnames, no paths.
 
 Delivery: the fleet's existing Telegram mechanism,
 ~/.hermes/scripts/fleet/conduit-send.sh (credentials live in the Conduit
@@ -46,8 +47,28 @@ def df_boot_gb(mount="/"):
     return round(used * 1024 / gb, 2), round(avail * 1024 / gb, 2)
 
 
-def load_state(path, keep_days):
-    """Load samples, prune older than keep_days."""
+MAX_SAMPLES = 2000          # ~500 days at one run every 6 h
+CLOCK_SKEW_S = 3600         # tolerate a sample this far in the future
+
+
+def _is_num(x):
+    return (isinstance(x, (int, float)) and not isinstance(x, bool)
+            and x == x and x not in (float("inf"), float("-inf")))
+
+
+def _valid_sample(s, cutoff, latest):
+    return (isinstance(s, dict)
+            and _is_num(s.get("ts")) and _is_num(s.get("used_gb"))
+            and cutoff <= s["ts"] <= latest)
+
+
+def load_state(path, keep_days, now=None, max_samples=MAX_SAMPLES):
+    """Load samples, oldest first.
+
+    Drops anything malformed (a corrupt file or a corrupt sample is
+    ignored, never fatal), samples older than keep_days, and samples
+    stamped in the future. Keeps at most the newest max_samples.
+    """
     samples = []
     if os.path.exists(path):
         try:
@@ -55,9 +76,14 @@ def load_state(path, keep_days):
                 samples = json.load(fh)
         except (ValueError, OSError):
             samples = []
-    cutoff = time.time() - keep_days * 86400
-    return [s for s in samples
-            if isinstance(s, dict) and s.get("ts", 0) >= cutoff]
+    if not isinstance(samples, list):
+        samples = []
+    now = time.time() if now is None else now
+    cutoff = now - keep_days * 86400
+    kept = [s for s in samples
+            if _valid_sample(s, cutoff, now + CLOCK_SKEW_S)]
+    kept.sort(key=lambda s: s["ts"])
+    return kept[-max_samples:] if max_samples > 0 else []
 
 
 def save_state(path, samples):
@@ -116,6 +142,11 @@ def main(argv=None):
     p.add_argument("--test-alert", action="store_true",
                    help="send a canary alert to Telegram and exit")
     args = p.parse_args(argv)
+    need = max(args.window_days, args.min_span_days)
+    if args.keep_days < need:
+        p.error("--keep-days (%g) must be at least --window-days and "
+                "--min-span-days (%g), or the growth alarm can never fire"
+                % (args.keep_days, need))
 
     if args.test_alert:
         used, free = df_boot_gb(args.mount)
@@ -131,13 +162,14 @@ def main(argv=None):
 
     used, free = df_boot_gb(args.mount)
     now = time.time()
-    samples = load_state(args.state, args.keep_days)
+    samples = load_state(args.state, args.keep_days, now=now)
     alarms = check(samples, free, used, now,
                    min_free_gb=args.min_free_gb,
                    max_growth_gb=args.max_growth_gb,
                    window_days=args.window_days,
                    min_span_days=args.min_span_days)
     samples.append({"ts": now, "used_gb": used, "free_gb": free})
+    samples = samples[-MAX_SAMPLES:]
     save_state(args.state, samples)
 
     if alarms:
