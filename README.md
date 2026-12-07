@@ -20,6 +20,14 @@ system snapshot at `/` does not reflect real usage).
 - Alarmed → posts a Telegram alert via the fleet's existing delivery shim
   (`~/.hermes/scripts/fleet/conduit-send.sh`; credentials live in the local
   Conduit plugin config — **no secrets in this repo, ever**).
+- Alarmed → the alert also lists the top 5 consumers by `du -skx` from a
+  built-in list (Content Caching's AssetCache, Library caches and developer
+  data, Downloads, Trash, …) plus any `--consumer PATH`. du is used rather
+  than Content Caching's own CacheUsed figure, which APFS clones inflate.
+  All du calls share a 60 s budget; a path du can't fully read is marked
+  `partial` or `unreadable` (AssetCache may need root or Full Disk Access
+  under cron), and a du failure never stops the alert. Healthy runs never
+  call du.
 - State: a small local JSON file (`disk-state.json`, gitignored) of
   `{timestamp, used_gb, free_gb}` samples, pruned to 14 days. No hostnames,
   no paths.
@@ -36,7 +44,8 @@ ruff check .                              # lint (rules pinned in ruff.toml)
 ```
 
 Options: `--min-free-gb --max-growth-gb --window-days --min-span-days
---keep-days --state PATH --mount PATH`.
+--keep-days --state PATH --mount PATH --consumer PATH (repeatable)
+--top N (0 turns the breakdown off)`.
 
 ## Deployment on the mini
 
