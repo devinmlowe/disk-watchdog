@@ -7,9 +7,12 @@ Python script, Python 3.9+ compatible, no dependencies.
 
 1. **Low free space** — free below `--min-free-gb` (default 50 GB).
 2. **Growth-rate** — used space grew more than `--max-growth-gb`
-   (default 10 GB) across a window of at least `--min-span-days`
-   (default 5) of recorded samples. This is the alarm that catches a
-   regression in its first week, before free space gets critical.
+ (default 10 GB) across a window of at least `--min-span-days`
+ (default 5) of recorded samples. This is the alarm that catches a
+ regression in its first week, before free space gets critical.
+
+Default mount: `/System/Volumes/Data` (the APFS Data volume — the read-only
+system snapshot at `/` does not reflect real usage).
 
 ## Behavior
 

@@ -112,7 +112,7 @@ def main(argv=None):
     p.add_argument("--min-span-days", type=float, default=5.0)
     p.add_argument("--keep-days", type=float, default=14.0)
     p.add_argument("--state", default=DEFAULT_STATE)
-    p.add_argument("--mount", default="/")
+    p.add_argument("--mount", default="/System/Volumes/Data")
     p.add_argument("--test-alert", action="store_true",
                    help="send a canary alert to Telegram and exit")
     args = p.parse_args(argv)
