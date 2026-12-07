@@ -1,0 +1,29 @@
+name: pii-guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan committed files for private endpoints / secrets
+        run: |
+          # No hostnames, LAN IPs, tailnet names, or credentials in committed
+          # files, ever. Real endpoints live in the gitignored local env.
+          MATCHES=$(grep -rInE \
+            'ts\.net|manatee|pinecone|heggemann|devinmlowe@|/Users/|ghp_[A-Za-z0-9]{20,}|sk-or-v1-|tskey-|BEGIN [A-Z ]*PRIVATE KEY|([0-9]{1,3}\.){3}[0-9]{1,3}' \
+            --exclude-dir=.git --exclude=pii-guard.yml . \
+            | grep -vE '0\.0\.0\.0|127\.0\.0\.1' || true)
+          if [ -n "$MATCHES" ]; then
+            echo "$MATCHES"
+            echo "::error::Private endpoint / credential pattern found in committed files"
+            exit 1
+          fi
+          echo "clean"

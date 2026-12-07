@@ -1,0 +1,11 @@
+# Local state (sampled disk numbers) — never commit
+disk-state.json
+disk-state.json.tmp
+
+# Local env — placeholders only in .env.example; real values stay local
+.env
+.env.*
+!.env.example
+
+__pycache__/
+.pytest_cache/

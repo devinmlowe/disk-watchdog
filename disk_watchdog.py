@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""disk-watchdog — alert when the boot volume is low on space or growing fast.
+
+Two alarms (defaults):
+  1. free space below  --min-free-gb   (default 50 GB)
+  2. used space grew more than --max-growth-gb (default 10 GB) across a
+     window of at least --min-span-days (default 5) of recorded samples
+     (the growth-rate alarm that would have caught the Nov-2026 disk
+     regression in its first week).
+
+State: a tiny local JSON file of {timestamp, used_gb, free_gb} samples,
+pruned to --keep-days (default 14). No hostnames, no paths.
+
+Delivery: the fleet's existing Telegram mechanism,
+~/.hermes/scripts/fleet/conduit-send.sh (credentials live in the Conduit
+plugin's local config — nothing secret in this repo).
+
+Exit 0 and silent when healthy. Exit 1 on alert-send failure or usage error.
+Python 3.9+, stdlib only.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+CONDUIT_SEND = os.path.expanduser(
+    "~/.hermes/scripts/fleet/conduit-send.sh")
+DEFAULT_STATE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "disk-state.json")
+
+
+def df_boot_gb(mount="/"):
+    """Return (used_gb, free_gb) for the mount from `df -k`."""
+    out = subprocess.run(["df", "-k", mount], capture_output=True,
+                         text=True, check=True).stdout
+    lines = out.strip().splitlines()
+    if len(lines) < 2:
+        raise ValueError("unexpected df output for %r" % mount)
+    cols = lines[-1].split()
+    # macOS/Linux df -k: Filesystem N-blocks Used Avail Capacity ...
+    kblocks, used, avail = int(cols[1]), int(cols[2]), int(cols[3])
+    gb = 1024 ** 3
+    return round(used * 1024 / gb, 2), round(avail * 1024 / gb, 2)
+
+
+def load_state(path, keep_days):
+    """Load samples, prune older than keep_days."""
+    samples = []
+    if os.path.exists(path):
+        try:
+            with open(path) as fh:
+                samples = json.load(fh)
+        except (ValueError, OSError):
+            samples = []
+    cutoff = time.time() - keep_days * 86400
+    return [s for s in samples
+            if isinstance(s, dict) and s.get("ts", 0) >= cutoff]
+
+
+def save_state(path, samples):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(samples, fh)
+    os.replace(tmp, path)
+
+
+def check(samples, free_gb, used_gb, now,
+          min_free_gb=50.0, max_growth_gb=10.0,
+          window_days=7.0, min_span_days=5.0):
+    """Return list of alarm strings for the current reading."""
+    alarms = []
+    if free_gb < min_free_gb:
+        alarms.append("free space %.1f GB < %.0f GB" % (free_gb, min_free_gb))
+    # growth-rate: compare against the oldest sample within the window that
+    # is at least min_span_days old (falls back to oldest known sample so a
+    # fresh state file still converges once enough history exists).
+    lo = now - window_days * 86400
+    candidates = [s for s in samples if lo <= s.get("ts", 0) <= now]
+    if candidates:
+        base = None
+        for s in candidates:  # oldest first (state is append-ordered)
+            if now - s["ts"] >= min_span_days * 86400:
+                base = s
+                break
+        if base is None:
+            base = candidates[0]
+        span_days = (now - base["ts"]) / 86400
+        if span_days >= min_span_days:
+            growth = used_gb - base["used_gb"]
+            if growth > max_growth_gb:
+                alarms.append(
+                    "used space grew +%.1f GB over %.1f days "
+                    "(> %.0f GB/%dd)" % (growth, span_days, max_growth_gb,
+                                         int(window_days)))
+    return alarms
+
+
+def notify(subject, text):
+    """Send via the fleet's conduit-send shim (Telegram delivery)."""
+    return subprocess.run([CONDUIT_SEND, "--subject", subject, text],
+                          capture_output=True, text=True, timeout=60)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--min-free-gb", type=float, default=50.0)
+    p.add_argument("--max-growth-gb", type=float, default=10.0)
+    p.add_argument("--window-days", type=float, default=7.0)
+    p.add_argument("--min-span-days", type=float, default=5.0)
+    p.add_argument("--keep-days", type=float, default=14.0)
+    p.add_argument("--state", default=DEFAULT_STATE)
+    p.add_argument("--mount", default="/")
+    p.add_argument("--test-alert", action="store_true",
+                   help="send a canary alert to Telegram and exit")
+    args = p.parse_args(argv)
+
+    if args.test_alert:
+        used, free = df_boot_gb(args.mount)
+        r = notify("disk-watchdog TEST",
+                   "Canary from disk-watchdog: delivery path works. "
+                   "Free %.1f GB / used %.1f GB on %s."
+                   % (free, used, args.mount))
+        if r.returncode != 0:
+            sys.stderr.write(r.stderr or "conduit-send failed\n")
+            return 1
+        print("test alert accepted")
+        return 0
+
+    used, free = df_boot_gb(args.mount)
+    now = time.time()
+    samples = load_state(args.state, args.keep_days)
+    alarms = check(samples, free, used, now,
+                   min_free_gb=args.min_free_gb,
+                   max_growth_gb=args.max_growth_gb,
+                   window_days=args.window_days,
+                   min_span_days=args.min_span_days)
+    samples.append({"ts": now, "used_gb": used, "free_gb": free})
+    save_state(args.state, samples)
+
+    if alarms:
+        text = ("disk-watchdog on the mini:\n" +
+                "\n".join("- " + a for a in alarms) +
+                "\nCurrent: %.1f GB free / %.1f GB used." % (free, used))
+        r = notify("disk-watchdog", text)
+        if r.returncode != 0:
+            sys.stderr.write(r.stderr or "conduit-send failed\n")
+            return 1
+        print("\n".join(alarms))
+    return 0
+
+
+def demo():
+    """Assert-based self-check: thresholds, growth window, state pruning."""
+    now = time.time()
+    day = 86400.0
+    # healthy
+    assert check([{"ts": now - 6 * day, "used_gb": 100.0}],
+                 free_gb=80.0, used_gb=100.0, now=now) == []
+    # low free space
+    assert check([], free_gb=40.0, used_gb=100.0, now=now) != []
+    # fast growth over 6 days
+    a = check([{"ts": now - 6 * day, "used_gb": 100.0}],
+              free_gb=80.0, used_gb=112.0, now=now)
+    assert any("grew" in x for x in a), a
+    # slow growth over 6 days -> no growth alarm
+    assert check([{"ts": now - 6 * day, "used_gb": 100.0}],
+                 free_gb=80.0, used_gb=105.0, now=now) == []
+    # too little history (2 days) -> no growth alarm even if +20 GB
+    assert check([{"ts": now - 2 * day, "used_gb": 100.0}],
+                 free_gb=80.0, used_gb=120.0, now=now) == []
+    # state pruning
+    import tempfile
+    fd, path = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        os.unlink(path)
+        save_state(path, [{"ts": now - 20 * day, "used_gb": 1.0},
+                          {"ts": now - 1 * day, "used_gb": 2.0}])
+        assert len(load_state(path, keep_days=14)) == 1
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+    print("demo: all self-checks passed")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--demo":
+        demo()
+    else:
+        sys.exit(main())

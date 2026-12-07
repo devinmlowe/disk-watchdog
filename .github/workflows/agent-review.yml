@@ -1,0 +1,43 @@
+name: Agent review
+
+# `agent-review` is intended as a required check on the default branch. A model
+# reads the pull request's diff and the job passes or fails on what it finds.
+#
+# pull_request_target, so this file, the script and the guidelines all come
+# from main: a pull request cannot rewrite its own reviewer. In exchange
+# the job holds a secret, so it must never check out or run anything from the
+# pull request. It reads the diff through the API, as text.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: agent-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  agent-review:
+    name: agent-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node .github/scripts/agent-review.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # Optional repository variables; the script has defaults.
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}

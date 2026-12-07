@@ -1,0 +1,33 @@
+name: PR title
+
+# Pull requests squash-merge, and the pull request's title becomes the commit
+# on main that the release job in ci.yml reads. So the title must be a
+# Conventional Commit: type(optional scope)!: description. fix -> patch,
+# feat -> minor, "!" -> major.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check the title is a Conventional Commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^()]+\))?!?: [^[:space:]].*$'
+          if printf '%s' "$TITLE" | grep -Eq "$pattern"; then
+            echo "OK: $TITLE"
+          else
+            echo "::error title=PR title is not a Conventional Commit::\"$TITLE\" should look like \"fix: dogs stop clipping through walls\" or \"feat(map)!: ...\". Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert."
+            exit 1
+          fi
