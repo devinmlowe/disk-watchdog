@@ -1,0 +1,8 @@
+# Pin the rule set so a new ruff release cannot turn CI red on its own.
+# These are ruff's classic defaults: pyflakes plus the error-class
+# pycodestyle rules. The source must stay Python 3.9 compatible (the
+# mini's system python).
+target-version = "py39"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
