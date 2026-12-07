@@ -41,7 +41,7 @@ def df_boot_gb(mount="/"):
         raise ValueError("unexpected df output for %r" % mount)
     cols = lines[-1].split()
     # macOS/Linux df -k: Filesystem N-blocks Used Avail Capacity ...
-    kblocks, used, avail = int(cols[1]), int(cols[2]), int(cols[3])
+    used, avail = int(cols[2]), int(cols[3])
     gb = 1024 ** 3
     return round(used * 1024 / gb, 2), round(avail * 1024 / gb, 2)
 

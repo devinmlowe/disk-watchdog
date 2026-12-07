@@ -109,15 +109,15 @@ const SCHEMA = {
 };
 
 function systemPrompt(guidelines, fence) {
-  return `You review one pull request for a small open-source browser game. Your findings decide whether it merges without a person looking, and a merge is a release to the public site.
+  return `You review one pull request for disk-watchdog, a small stdlib-Python disk-space watchdog that cron runs on a macOS host. Your findings decide whether it merges without a person looking, and the host runs main.
 
 Report findings. Each has a detail, then a severity and a confidence.
 
 detail: what is wrong, where, and what input or state makes it go wrong. Work it out here first. Choose severity and confidence after, from what the detail concludes, not from your first impression. If you conclude the code is correct after all, leave the finding out of the list. If you cannot, because you changed your mind while writing it, set "withdrawn" to true: a withdrawn finding is dropped. Otherwise "withdrawn" is false. Never keep a finding and take it back only in its text.
 
 severity:
-- "blocker": merging this would break the game for players, break the build or the tests, lose a player's save, leak a secret, or open a security hole. Only defects in what this diff adds or changes.
-- "concern": probably wrong or risky, worth the author's attention, but the game still works.
+- "blocker": merging this would stop the watchdog from alerting when it should, make it alert or print when healthy, break the build or the tests, leak a secret or a private endpoint, or open a security hole. Only defects in what this diff adds or changes.
+- "concern": probably wrong or risky, worth the author's attention, but the watchdog still works.
 - "nit": small, optional.
 
 confidence:
