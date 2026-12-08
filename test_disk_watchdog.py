@@ -349,3 +349,45 @@ def test_main_healthy_and_top_zero_run_no_du(monkeypatch, tmp_path, sent):
     monkeypatch.setattr(dw, "df_boot_gb", lambda mount="/": (100.0, 20.0))
     assert dw.main(["--state", str(tmp_path / "a.json"), "--top", "0"]) == 0
     assert len(sent) == 1 and "Top consumers" not in sent[0][1]
+
+
+# --- unreadable consumers always shown (#9) ------------------------------
+
+def test_du_gb_names_permission_denied():
+    run = _du_runner({"/x": 0}, rc={"/x": 1})
+    orig = run
+
+    def with_stderr(cmd, **kw):
+        r = orig(cmd, **kw)
+        r.stderr = "du: /x/Data: Permission denied\n"
+        return r
+
+    assert dw.du_gb("/x", 5, with_stderr) == (0.0, "partial: permission denied")
+
+
+def test_near_zero_partial_is_listed_as_unreadable(tmp_path):
+    big = _dirs(tmp_path, "a", "b", "c", "d", "e", "f")
+    (cache,) = _dirs(tmp_path, "AssetCache")
+    sizes = {p: (i + 1) * GB_KB for i, p in enumerate(big)}
+    sizes[cache] = 12  # a few KB readable, the rest denied
+    run = _du_runner(sizes, rc={cache: 1})
+    lines = dw.top_consumers([cache] + big, top=5, runner=run)
+    assert len(lines) == 6
+    assert lines[-1].endswith("%s (unreadable)" % cache)
+    assert not any("0.0 GB" in ln for ln in lines)
+
+
+def test_partial_outside_top_n_is_still_listed(tmp_path):
+    a, b, c = _dirs(tmp_path, "a", "b", "c")
+    run = _du_runner({a: 30 * GB_KB, b: 20 * GB_KB, c: 2 * GB_KB},
+                     rc={c: 1})
+    lines = dw.top_consumers([a, b, c], top=2, runner=run)
+    assert len(lines) == 3
+    assert lines[2].endswith("%s (partial)" % c) and "2.0 GB" in lines[2]
+
+
+def test_clean_reads_outside_top_n_stay_hidden(tmp_path):
+    a, b, c = _dirs(tmp_path, "a", "b", "c")
+    run = _du_runner({a: 3 * GB_KB, b: 2 * GB_KB, c: 1 * GB_KB})
+    lines = dw.top_consumers([a, b, c], top=2, runner=run)
+    assert len(lines) == 2 and not any(ln.endswith(c) for ln in lines)

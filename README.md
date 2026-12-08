@@ -26,7 +26,8 @@ system snapshot at `/` does not reflect real usage).
   than Content Caching's own CacheUsed figure, which APFS clones inflate.
   All du calls share a 60 s budget; a path du can't fully read is marked
   `partial` or `unreadable` (AssetCache may need root or Full Disk Access
-  under cron), and a du failure never stops the alert. Healthy runs never
+  under cron) and is always listed, even outside the top N, so a blind
+  spot stays visible. A du failure never stops the alert. Healthy runs never
   call du.
 - State: a small local JSON file (`disk-state.json`, gitignored) of
   `{timestamp, used_gb, free_gb}` samples, pruned to 14 days. No hostnames,
